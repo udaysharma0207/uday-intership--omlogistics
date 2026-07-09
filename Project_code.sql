@@ -217,6 +217,8 @@ INSERT INTO Payments (invoice_id, payment_date, payment_status) VALUES
 (18,'2026-07-21','Paid'),
 (19,'2026-07-22','Paid'),
 (20,NULL,'Pending');
+
+## BASIC QUERIES
 # TOTAL CUSTOMERS 
 SELECT COUNT(*) AS Total_Customers
 FROM Customers;
@@ -291,37 +293,320 @@ JOIN Drivers d ON s.driver_id=d.driver_id
 JOIN Vehicles v ON s.vehicle_id=v.vehicle_id
 JOIN Routes r ON s.route_id=r.route_id;
 
-# Customer Order Report
+## ADVANCED QUERIES
+# 1.Top 10 Customers by Total Shipment Value in Last 30 Days
+SELECT
+    c.customer_id,
+    c.customer_name,
+    SUM(o.shipment_value) AS Total_Shipment_Value
+FROM Customers c
+JOIN Orders o
+ON c.customer_id = o.customer_id
+WHERE o.order_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
+GROUP BY c.customer_id, c.customer_name
+ORDER BY Total_Shipment_Value DESC
+LIMIT 10;
+
+# 2.Average Delivery Time per Route using DENSE_RANK()
+SELECT
+    r.route_id,
+    r.source_city,
+    r.destination_city,
+    AVG(DATEDIFF(s.delivery_date, s.dispatch_date)) AS Avg_Delivery_Days,
+    DENSE_RANK() OVER(
+        ORDER BY AVG(DATEDIFF(s.delivery_date, s.dispatch_date))
+    ) AS Route_Rank
+FROM Shipments s
+JOIN Routes r
+ON s.route_id = r.route_id
+WHERE s.delivery_date IS NOT NULL
+GROUP BY r.route_id, r.source_city, r.destination_city;
+
+# 3.Shipments Delayed by More Than 2 Days with Driver & Vehicle Details
+SELECT
+    s.shipment_id,
+    d.driver_name,
+    v.vehicle_no,
+    DATEDIFF(s.delivery_date, s.dispatch_date) AS Delay_Days
+FROM Shipments s
+JOIN Drivers d
+ON s.driver_id = d.driver_id
+JOIN Vehicles v
+ON s.vehicle_id = v.vehicle_id
+WHERE DATEDIFF(s.delivery_date, s.dispatch_date) > 2;
+
+# 4.Month-over-Month Revenue using LAG()
+SELECT
+    MONTH(order_date) AS Month,
+    SUM(shipment_value) AS Revenue,
+    LAG(SUM(shipment_value))
+    OVER(ORDER BY MONTH(order_date)) AS Previous_Month_Revenue
+FROM Orders
+GROUP BY MONTH(order_date);
+
+# 5.Drivers with Highest On-Time Delivery Percentage (CTE + Aggregation)
+WITH DriverPerformance AS
+(
+SELECT
+driver_id,
+COUNT(*) AS TotalShipments,
+SUM(
+CASE
+WHEN delivery_date<=dispatch_date+INTERVAL 2 DAY
+THEN 1
+ELSE 0
+END
+) AS OnTime
+FROM Shipments
+GROUP BY driver_id
+)
+
+SELECT
+d.driver_name,
+ROUND((OnTime*100.0)/TotalShipments,2) AS OnTimePercentage
+FROM DriverPerformance dp
+JOIN Drivers d
+ON dp.driver_id=d.driver_id
+ORDER BY OnTimePercentage DESC;
+
+# 6.Orders with No Payment Received After 15 Days
+SELECT
+o.order_id,
+i.invoice_id,
+p.payment_status,
+s.delivery_date
+FROM Orders o
+JOIN Invoices i
+ON o.order_id=i.order_id
+JOIN Payments p
+ON i.invoice_id=p.invoice_id
+JOIN Shipments s
+ON o.order_id=s.order_id
+WHERE p.payment_status='Pending'
+AND DATEDIFF(CURDATE(),s.delivery_date)>15;
+
+# 7.Recursive CTE for Route Hierarchy.....(FOR THIS OUR CURRENT DB DOESN'T HAVE parent_route_id COLUMN SO WE HAVE TO ADD IT.)
+ALTER TABLE Routes
+ADD parent_route_id INT NULL;
+UPDATE Routes
+SET parent_route_id = NULL
+WHERE route_id = 1;
+UPDATE Routes
+SET parent_route_id = 1
+WHERE route_id = 2;
+UPDATE Routes
+SET parent_route_id = 2
+WHERE route_id = 3;
+UPDATE Routes
+SET parent_route_id = NULL
+WHERE route_id = 4;
+UPDATE Routes
+SET parent_route_id = 4
+WHERE route_id = 5; 
+# NOW THE QUERY BEGINS 
+WITH RECURSIVE RouteHierarchy AS
+(
+SELECT
+route_id,
+source_city,
+destination_city,
+parent_route_id
+FROM Routes
+WHERE parent_route_id IS NULL
+UNION ALL
+SELECT
+r.route_id,
+r.source_city,
+r.destination_city,
+r.parent_route_id
+FROM Routes r
+JOIN RouteHierarchy rh
+ON r.parent_route_id=rh.route_id
+)
+SELECT * FROM RouteHierarchy;
+
+## STORED PROCEDURES 
+# 1. GetAverageDeliveryTime()
 DELIMITER $$
-CREATE PROCEDURE CustomerOrderReport()
+CREATE PROCEDURE GetAverageDeliveryTime()
 BEGIN
     SELECT
-        c.customer_id,
-        c.customer_name,
-        COUNT(o.order_id) AS Total_Orders,
-        SUM(o.shipment_value) AS Total_Shipment_Value
-    FROM Customers c
-    JOIN Orders o
-        ON c.customer_id = o.customer_id
-    GROUP BY c.customer_id, c.customer_name;
+        r.route_id,
+        r.source_city,
+        r.destination_city,
+        AVG(DATEDIFF(s.delivery_date,s.dispatch_date)) AS AvgDeliveryDays,
+        DENSE_RANK() OVER(
+            ORDER BY AVG(DATEDIFF(s.delivery_date,s.dispatch_date))
+        ) AS RouteRank
+    FROM Shipments s
+    JOIN Routes r
+        ON s.route_id=r.route_id
+    WHERE s.delivery_date IS NOT NULL
+    GROUP BY r.route_id,r.source_city,r.destination_city;
 END $$
 DELIMITER ;
 
-# Pending Payments Report
+CALL GetAverageDeliveryTime();
+
+# 2. GetDelayedShipments()
 DELIMITER $$
-CREATE PROCEDURE PendingPayments()
+CREATE PROCEDURE GetDelayedShipments(IN delay_days INT)
 BEGIN
     SELECT
-        i.invoice_id,
-        i.amount,
-        p.payment_status
-    FROM Invoices i
-    JOIN Payments p
-        ON i.invoice_id = p.invoice_id
-    WHERE p.payment_status = 'Pending';
+        s.shipment_id,
+        d.driver_name,
+        v.vehicle_no,
+        DATEDIFF(s.delivery_date,s.dispatch_date) AS DelayDays
+    FROM Shipments s
+    JOIN Drivers d
+        ON s.driver_id=d.driver_id
+    JOIN Vehicles v
+        ON s.vehicle_id=v.vehicle_id
+    WHERE DATEDIFF(s.delivery_date,s.dispatch_date) > delay_days;
 END $$
 DELIMITER ;
 
-CALL CustomerOrderReport();
-CALL PendingPayments();
+CALL GetDelayedShipments(2);
+
+# GetRouteHierarchy()
+DELIMITER $$
+CREATE PROCEDURE GetRouteHierarchy()
+BEGIN
+WITH RECURSIVE RouteHierarchy AS
+(
+    SELECT
+        route_id,
+        source_city,
+        destination_city,
+        parent_route_id
+    FROM Routes
+    WHERE parent_route_id IS NULL
+    UNION ALL
+    SELECT
+        r.route_id,
+        r.source_city,
+        r.destination_city,
+        r.parent_route_id
+    FROM Routes r
+    JOIN RouteHierarchy rh
+        ON r.parent_route_id = rh.route_id
+)
+SELECT * FROM RouteHierarchy;
+END $$
+DELIMITER ;
+
+CALL GetRouteHierarchy();
+
+## FUNCTIONS 
+# 1. Total Shipment Value of a Customer
+DELIMITER $$
+CREATE FUNCTION GetTotalShipmentValue(cust_id INT)
+RETURNS DECIMAL(10,2)
+DETERMINISTIC
+BEGIN
+    DECLARE total DECIMAL(10,2);
+
+    SELECT SUM(shipment_value)
+    INTO total
+    FROM Orders
+    WHERE customer_id = cust_id;
+
+    RETURN IFNULL(total,0);
+END $$
+DELIMITER ;
+
+SELECT GetTotalShipmentValue(1);
+
+# 2. Delivery Days
+DELIMITER $$
+CREATE FUNCTION GetDeliveryDays
+(
+dispatch DATE,
+delivery DATE
+)
+RETURNS INT
+DETERMINISTIC
+BEGIN
+    RETURN DATEDIFF(delivery,dispatch);
+END $$
+DELIMITER ;
+
+SELECT GetDeliveryDays('2026-07-01','2026-07-04');
+
+# 3. Pending Payment Count
+DELIMITER $$
+CREATE FUNCTION GetPendingPayments()
+RETURNS INT
+DETERMINISTIC
+BEGIN
+    DECLARE cnt INT;
+    SELECT COUNT(*)
+    INTO cnt
+    FROM Payments
+    WHERE payment_status='Pending';
+
+    RETURN cnt;
+END $$
+DELIMITER ;
+
+SELECT GetPendingPayments();
+
+## VIEWS 
+# 1. Customer Orders View
+CREATE VIEW CustomerOrdersView AS
+SELECT
+    c.customer_id,
+    c.customer_name,
+    o.order_id,
+    o.order_date,
+    o.shipment_value,
+    o.status
+FROM Customers c
+JOIN Orders o
+ON c.customer_id = o.customer_id;
+
+SELECT * FROM CustomerOrdersView;
+
+# 2. Shipment Details View
+CREATE VIEW ShipmentDetailsView AS
+SELECT
+    s.shipment_id,
+    c.customer_name,
+    d.driver_name,
+    v.vehicle_no,
+    r.source_city,
+    r.destination_city,
+    s.dispatch_date,
+    s.delivery_date,
+    s.status
+FROM Shipments s
+JOIN Orders o
+ON s.order_id = o.order_id
+JOIN Customers c
+ON o.customer_id = c.customer_id
+JOIN Drivers d
+ON s.driver_id = d.driver_id
+JOIN Vehicles v
+ON s.vehicle_id = v.vehicle_id
+JOIN Routes r
+ON s.route_id = r.route_id;
+
+SELECT * FROM ShipmentDetailsView;
+
+# 3. Payment Status View
+CREATE VIEW PaymentStatusView AS
+SELECT
+    o.order_id,
+    i.invoice_id,
+    i.amount,
+    p.payment_status,
+    p.payment_date
+FROM Orders o
+JOIN Invoices i
+ON o.order_id = i.order_id
+JOIN Payments p
+ON i.invoice_id = p.invoice_id;
+
+SELECT * FROM PaymentStatusView;
+
 
